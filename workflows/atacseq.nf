@@ -1,7 +1,7 @@
 /*
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
     PRINT PARAMS SUMMARY
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 */
 
 include { paramsSummaryLog; paramsSummaryMap } from 'plugin/nf-validation'
@@ -26,9 +26,9 @@ if (!params.ataqv_mito_reference && params.mito_name) {
 }
 
 /*
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
     CONFIG FILES
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 */
 
 ch_multiqc_config        = Channel.fromPath("$projectDir/assets/multiqc_config.yml", checkIfExists: true)
@@ -55,9 +55,9 @@ ch_multiqc_merged_replicate_deseq2_pca_header        = file("$projectDir/assets/
 ch_multiqc_merged_replicate_deseq2_clustering_header = file("$projectDir/assets/multiqc/merged_replicate_deseq2_clustering_header.txt", checkIfExists: true)
 
 /*
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
     IMPORT LOCAL MODULES/SUBWORKFLOWS
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 */
 
 include { IGV     } from '../modules/local/igv'
@@ -66,9 +66,10 @@ include { MULTIQC } from '../modules/local/multiqc'
 //
 // SUBWORKFLOW: Consisting of a mix of local and nf-core/modules
 //
-include { INPUT_CHECK    } from '../subworkflows/local/input_check'
-include { PREPARE_GENOME } from '../subworkflows/local/prepare_genome'
-include { ALIGN_STAR     } from '../subworkflows/local/align_star'
+include { INPUT_CHECK            } from '../subworkflows/local/input_check'
+include { PREPARE_GENOME         } from '../subworkflows/local/prepare_genome'
+include { ALIGN_STAR             } from '../subworkflows/local/align_star'
+include { UMI_ATACSEQ_PREPROCESS } from '../subworkflows/local/umi_atacseq_preprocess'
 include { BIGWIG_PLOT_DEEPTOOLS as MERGED_LIBRARY_BIGWIG_PLOT_DEEPTOOLS       } from '../subworkflows/local/bigwig_plot_deeptools'
 include { BAM_FILTER_BAMTOOLS as MERGED_LIBRARY_FILTER_BAM                    } from '../subworkflows/local/bam_filter_bamtools'
 include { BAM_BEDGRAPH_BIGWIG_BEDTOOLS_UCSC as MERGED_LIBRARY_BAM_TO_BIGWIG   } from '../subworkflows/local/bam_bedgraph_bigwig_bedtools_ucsc'
@@ -80,9 +81,9 @@ include { BED_CONSENSUS_QUANTIFY_QC_BEDTOOLS_FEATURECOUNTS_DESEQ2 as MERGED_LIBR
 include { BED_CONSENSUS_QUANTIFY_QC_BEDTOOLS_FEATURECOUNTS_DESEQ2 as MERGED_REPLICATE_CONSENSUS_PEAKS } from '../subworkflows/local/bed_consensus_quantify_qc_bedtools_featurecounts_deseq2.nf'
 
 /*
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
     IMPORT NF-CORE MODULES/SUBWORKFLOWS
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 */
 
 //
@@ -98,6 +99,9 @@ include { ATAQV_MKARV as MERGED_LIBRARY_ATAQV_MKARV                             
 include { PICARD_MERGESAMFILES as PICARD_MERGESAMFILES_LIBRARY   } from '../modules/nf-core/picard/mergesamfiles/main'
 include { PICARD_MERGESAMFILES as PICARD_MERGESAMFILES_REPLICATE } from '../modules/nf-core/picard/mergesamfiles/main'
 
+include { CUSTOM_UMI_DEDUP as MERGED_LIBRARY_UMITOOLS_DEDUP } from '../modules/local/custom_umi_dedup/main'
+include { SAMTOOLS_INDEX as MERGED_LIBRARY_UMITOOLS_INDEX } from '../modules/nf-core/samtools/index/main'
+
 //
 // SUBWORKFLOW: Consisting entirely of nf-core/modules
 //
@@ -108,11 +112,12 @@ include { FASTQ_ALIGN_CHROMAP              } from '../subworkflows/nf-core/fastq
 
 include { BAM_MARKDUPLICATES_PICARD as MERGED_LIBRARY_MARKDUPLICATES_PICARD   } from '../subworkflows/nf-core/bam_markduplicates_picard/main'
 include { BAM_MARKDUPLICATES_PICARD as MERGED_REPLICATE_MARKDUPLICATES_PICARD } from '../subworkflows/nf-core/bam_markduplicates_picard/main'
+include { BAM_STATS_SAMTOOLS as MERGED_LIBRARY_UMITOOLS_BAM_STATS              } from '../subworkflows/nf-core/bam_stats_samtools/main'
 
 /*
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
     RUN MAIN WORKFLOW
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 */
 
 // Info required for completion email and summary
@@ -144,18 +149,40 @@ workflow ATACSEQ {
     // ! There is currently no tooling to help you write a sample sheet schema
 
     //
-    // SUBWORKFLOW: Read QC and trim adapters
+    // SUBWORKFLOW: Read QC (+ standard TrimGalore trimming, unless --with_umi is set)
+    //
+    // When --with_umi is set, UMI extraction + Mosaic End trimming is handled below by
+    // UMI_ATACSEQ_PREPROCESS instead, so TrimGalore trimming here is skipped to avoid
+    // double-trimming. FastQC still runs as normal for QC purposes.
     //
     FASTQ_FASTQC_UMITOOLS_TRIMGALORE (
         INPUT_CHECK.out.reads,
         params.skip_fastqc || params.skip_qc,
         false,
         false,
-        params.skip_trimming,
+        params.with_umi || params.skip_trimming,
         0,
         params.min_trimmed_reads
     )
     ch_versions = ch_versions.mix(FASTQ_FASTQC_UMITOOLS_TRIMGALORE.out.versions)
+
+    //
+    // SUBWORKFLOW: UMI extraction + Mosaic End adapter trimming
+    //              (UMI-tagged Tn5 ATAC-seq library prep, e.g. --with_umi)
+    //
+    // Output channel shape matches FASTQ_FASTQC_UMITOOLS_TRIMGALORE.out.reads exactly,
+    // so it's a drop-in replacement for everything downstream (alignment onwards).
+    //
+    ch_trimmed_reads = FASTQ_FASTQC_UMITOOLS_TRIMGALORE.out.reads
+    ch_umi_extract_log = Channel.empty()
+    if (params.with_umi) {
+        UMI_ATACSEQ_PREPROCESS (
+            FASTQ_FASTQC_UMITOOLS_TRIMGALORE.out.reads
+        )
+        ch_trimmed_reads   = UMI_ATACSEQ_PREPROCESS.out.reads
+        ch_umi_extract_log = UMI_ATACSEQ_PREPROCESS.out.umi_log
+        ch_versions        = ch_versions.mix(UMI_ATACSEQ_PREPROCESS.out.versions)
+    }
 
     //
     // SUBWORKFLOW: Alignment with BWA & BAM QC
@@ -167,7 +194,7 @@ workflow ATACSEQ {
     ch_samtools_idxstats = Channel.empty()
     if (params.aligner == 'bwa') {
         FASTQ_ALIGN_BWA (
-            FASTQ_FASTQC_UMITOOLS_TRIMGALORE.out.reads,
+            ch_trimmed_reads,
             PREPARE_GENOME.out.bwa_index,
             false,
             PREPARE_GENOME.out.fasta
@@ -188,7 +215,7 @@ workflow ATACSEQ {
     //
     if (params.aligner == 'bowtie2') {
         FASTQ_ALIGN_BOWTIE2 (
-            FASTQ_FASTQC_UMITOOLS_TRIMGALORE.out.reads,
+            ch_trimmed_reads,
             PREPARE_GENOME.out.bowtie2_index,
             params.save_unaligned,
             false,
@@ -210,7 +237,7 @@ workflow ATACSEQ {
     //
     if (params.aligner == 'chromap') {
         FASTQ_ALIGN_CHROMAP (
-            FASTQ_FASTQC_UMITOOLS_TRIMGALORE.out.reads,
+            ch_trimmed_reads,
             PREPARE_GENOME.out.chromap_index,
             PREPARE_GENOME.out.fasta
                 .map {
@@ -235,7 +262,7 @@ workflow ATACSEQ {
     ch_star_multiqc = Channel.empty()
     if (params.aligner == 'star') {
         ALIGN_STAR (
-            FASTQ_FASTQC_UMITOOLS_TRIMGALORE.out.reads,
+            ch_trimmed_reads,
             PREPARE_GENOME.out.star_index,
             PREPARE_GENOME.out.fasta
                 .map {
@@ -312,6 +339,56 @@ workflow ATACSEQ {
     ch_versions = ch_versions.mix(MERGED_LIBRARY_FILTER_BAM.out.versions)
 
     //
+    // MODULE: Duplicate removal
+    //
+    // Default: duplicates already removed above inside MERGED_LIBRARY_FILTER_BAM
+    // (BAMTOOLS_FILTER drops reads flagged as duplicate by Picard MarkDuplicates,
+    // unless --keep_dups is set).
+    //
+    // --with_umi (+ --umi_tools_dedup, on by default when --with_umi is set):
+    // BAMTOOLS_FILTER is configured (see conf/modules.config) to skip the coordinate-based
+    // duplicate removal in this case, and umitools/dedup is run here instead, using the
+    // UMIs extracted earlier by UMI_ATACSEQ_PREPROCESS. All downstream steps consume
+    // ch_filtered_bam/ch_filtered_bai/etc. so nothing further needs to change.
+    //
+    ch_filtered_bam      = MERGED_LIBRARY_FILTER_BAM.out.bam
+    ch_filtered_bai      = MERGED_LIBRARY_FILTER_BAM.out.bai
+    ch_filtered_stats    = MERGED_LIBRARY_FILTER_BAM.out.stats
+    ch_filtered_flagstat = MERGED_LIBRARY_FILTER_BAM.out.flagstat
+    ch_filtered_idxstats = MERGED_LIBRARY_FILTER_BAM.out.idxstats
+    if (params.with_umi && params.umi_tools_dedup) {
+        MERGED_LIBRARY_UMITOOLS_DEDUP (
+            MERGED_LIBRARY_FILTER_BAM.out.bam.join(MERGED_LIBRARY_FILTER_BAM.out.bai, by: [0])
+        )
+        // Note: this version of UMITOOLS_DEDUP publishes its version via a topic channel
+        // (`topic: versions`) instead of a `versions.yml` output -- collected globally at
+        // the end of this workflow instead of mixed in here.
+        ch_versions = ch_versions.mix(MERGED_LIBRARY_UMITOOLS_DEDUP.out.versions)
+
+        MERGED_LIBRARY_UMITOOLS_INDEX (
+            MERGED_LIBRARY_UMITOOLS_DEDUP.out.bam
+        )
+        ch_versions = ch_versions.mix(MERGED_LIBRARY_UMITOOLS_INDEX.out.versions.first())
+
+        MERGED_LIBRARY_UMITOOLS_BAM_STATS (
+            MERGED_LIBRARY_UMITOOLS_DEDUP.out.bam.join(MERGED_LIBRARY_UMITOOLS_INDEX.out.bai, by: [0]),
+            PREPARE_GENOME
+                .out
+                .fasta
+                .map {
+                    [ [:], it ]
+                }
+        )
+        ch_versions = ch_versions.mix(MERGED_LIBRARY_UMITOOLS_BAM_STATS.out.versions)
+
+        ch_filtered_bam      = MERGED_LIBRARY_UMITOOLS_DEDUP.out.bam
+        ch_filtered_bai      = MERGED_LIBRARY_UMITOOLS_INDEX.out.bai
+        ch_filtered_stats    = MERGED_LIBRARY_UMITOOLS_BAM_STATS.out.stats
+        ch_filtered_flagstat = MERGED_LIBRARY_UMITOOLS_BAM_STATS.out.flagstat
+        ch_filtered_idxstats = MERGED_LIBRARY_UMITOOLS_BAM_STATS.out.idxstats
+    }
+
+    //
     // MODULE: Preseq coverage analysis
     //
     ch_preseq_multiqc = Channel.empty()
@@ -329,9 +406,7 @@ workflow ATACSEQ {
     ch_picardcollectmultiplemetrics_multiqc = Channel.empty()
     if (!params.skip_picard_metrics) {
         MERGED_LIBRARY_PICARD_COLLECTMULTIPLEMETRICS (
-            MERGED_LIBRARY_FILTER_BAM
-                .out
-                .bam
+            ch_filtered_bam
                 .map {
                     [ it[0], it[1], [] ]
                 },
@@ -356,7 +431,7 @@ workflow ATACSEQ {
     // SUBWORKFLOW: Normalised bigWig coverage tracks
     //
     MERGED_LIBRARY_BAM_TO_BIGWIG (
-        MERGED_LIBRARY_FILTER_BAM.out.bam.join(MERGED_LIBRARY_FILTER_BAM.out.flagstat, by: [0]),
+        ch_filtered_bam.join(ch_filtered_flagstat, by: [0]),
         PREPARE_GENOME.out.chrom_sizes
     )
     ch_versions = ch_versions.mix(MERGED_LIBRARY_BAM_TO_BIGWIG.out.versions)
@@ -376,10 +451,8 @@ workflow ATACSEQ {
     }
 
     // Create channels: [ meta, [bam], [bai] ] or [ meta, [ bam, control_bam ] [ bai, control_bai ] ]
-    MERGED_LIBRARY_FILTER_BAM
-        .out
-        .bam
-        .join(MERGED_LIBRARY_FILTER_BAM.out.bai, by: [0])
+    ch_filtered_bam
+        .join(ch_filtered_bai, by: [0])
         .set { ch_bam_bai }
 
     if (params.with_control) {
@@ -520,9 +593,7 @@ workflow ATACSEQ {
     if (!params.skip_merge_replicates) {
 
         // Check if we have multiple replicates
-        MERGED_LIBRARY_FILTER_BAM
-            .out
-            .bam
+        ch_filtered_bam
             .map {
                 meta, bam ->
                     def meta_clone = meta.clone()
@@ -690,8 +761,18 @@ workflow ATACSEQ {
     //
     // MODULE: Pipeline reporting
     //
+    // Newer nf-core modules (e.g. the installed CUTADAPT and UMITOOLS_DEDUP) publish their
+    // tool versions via a `topic: versions` channel instead of a versions.yml file output.
+    // Convert those into the same YAML-fragment shape the rest of the pipeline uses so they
+    // still end up in the collated versions file / MultiQC report.
+    //
+    ch_topic_versions = Channel.topic('versions')
+        .unique()
+        .map { process, name, version -> "\"${process}\":\n    ${name}: ${version}\n" }
+        .collectFile(name: 'topic_versions.yml', newLine: false)
+
     CUSTOM_DUMPSOFTWAREVERSIONS (
-        ch_versions.unique().collectFile(name: 'collated_versions.yml')
+        ch_versions.unique().mix(ch_topic_versions).collectFile(name: 'collated_versions.yml')
     )
 
     //
@@ -723,9 +804,9 @@ workflow ATACSEQ {
             MERGED_LIBRARY_MARKDUPLICATES_PICARD.out.idxstats.collect{it[1]}.ifEmpty([]),
             MERGED_LIBRARY_MARKDUPLICATES_PICARD.out.metrics.collect{it[1]}.ifEmpty([]),
 
-            MERGED_LIBRARY_FILTER_BAM.out.stats.collect{it[1]}.ifEmpty([]),
-            MERGED_LIBRARY_FILTER_BAM.out.flagstat.collect{it[1]}.ifEmpty([]),
-            MERGED_LIBRARY_FILTER_BAM.out.idxstats.collect{it[1]}.ifEmpty([]),
+            ch_filtered_stats.collect{it[1]}.ifEmpty([]),
+            ch_filtered_flagstat.collect{it[1]}.ifEmpty([]),
+            ch_filtered_idxstats.collect{it[1]}.ifEmpty([]),
             ch_picardcollectmultiplemetrics_multiqc.collect{it[1]}.ifEmpty([]),
 
             ch_preseq_multiqc.collect{it[1]}.ifEmpty([]),
@@ -758,9 +839,9 @@ workflow ATACSEQ {
 }
 
 /*
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
     COMPLETION EMAIL AND SUMMARY
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 */
 
 workflow.onComplete {
@@ -776,7 +857,8 @@ workflow.onComplete {
 }
 
 /*
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
     THE END
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 */
+
