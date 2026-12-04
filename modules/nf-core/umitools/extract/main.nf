@@ -24,6 +24,10 @@ process UMITOOLS_EXTRACT {
     def prefix = task.ext.prefix ?: "${meta.id}"
     if (meta.single_end) {
         """
+        #Prevent matplotlib from using a non-writable HOME
+        mkdir -p .tmp && chmod 777 .tmp
+        export MPLCONFIGDIR=.tmp
+
         umi_tools \\
             extract \\
             -I $reads \\
@@ -33,11 +37,15 @@ process UMITOOLS_EXTRACT {
 
         cat <<-END_VERSIONS > versions.yml
         "${task.process}":
-            umitools: \$(umi_tools --version 2>&1 | sed 's/^.*UMI-tools version://; s/ *\$//')
+            umitools: \$(umi_tools --version 2>&1 | grep -o 'UMI-tools version:.*' | sed 's/^.*UMI-tools version://; s/ *\$//')
         END_VERSIONS
         """
     }  else {
         """
+        #Prevent matplotlib from using a non-writable HOME
+        mkdir -p .tmp && chmod 777 .tmp
+        export MPLCONFIGDIR=.tmp
+
         umi_tools \\
             extract \\
             -I ${reads[0]} \\
@@ -49,7 +57,7 @@ process UMITOOLS_EXTRACT {
 
         cat <<-END_VERSIONS > versions.yml
         "${task.process}":
-            umitools: \$(umi_tools --version 2>&1 | sed 's/^.*UMI-tools version://; s/ *\$//')
+            umitools: \$(umi_tools --version 2>&1 | grep -o 'UMI-tools version:.*' | sed 's/^.*UMI-tools version://; s/ *\$//')
         END_VERSIONS
         """
     }
